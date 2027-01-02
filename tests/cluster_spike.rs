@@ -98,6 +98,7 @@ async fn three_node_cluster_replicates_and_fails_over() {
                 root: root.clone(),
                 segment_config: seg_config(),
                 partition_count: 1,
+                metrics: None,
                 consumer_config: Default::default(),
             },
             Arc::new(DurableVisibility::new()),

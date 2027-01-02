@@ -161,6 +161,7 @@ async fn main() -> io::Result<()> {
                     segment_config: shared_segment_config(),
                     partition_count: DispatcherConfig::default().lane_count,
                     consumer_config: cc,
+                    metrics: Some(metrics.clone()),
                 },
                 visibility.clone(),
                 init,

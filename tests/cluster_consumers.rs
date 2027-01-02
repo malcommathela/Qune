@@ -449,3 +449,35 @@ async fn leave_transfers_ownership_and_fences_old_epoch() {
     h.shutdown_all();
     h.cleanup();
 }
+
+/// Follower-connected consumer operations must fail closed with an
+/// explicit NOT_LEADER status (retryable against the leader), never a
+/// generic error and never silently served by local state.
+#[tokio::test]
+async fn follower_consumer_ops_return_not_leader() {
+    let mut h = Harness::start(3).await;
+    let leader = find_leader(&h).await.expect("leader");
+    for i in 0..3 {
+        if i == leader {
+            continue;
+        }
+        let addr = h.brokers[i].client_addr.clone();
+        let mut m = Member::connect(&addr).await.expect("follower connection");
+        let (_epoch, _owned, st) = m.join("member-x", "g-nl").await.expect("join response");
+        assert_eq!(
+            st, DELIVERY_NOT_LEADER,
+            "join on follower {i} must return NOT_LEADER"
+        );
+        let (_e2, _o2, st2) = m
+            .heartbeat(0, "member-x", "g-nl")
+            .await
+            .expect("heartbeat response");
+        assert_eq!(
+            st2, DELIVERY_NOT_LEADER,
+            "heartbeat on follower {i} must return NOT_LEADER"
+        );
+        drop(m);
+    }
+    h.shutdown_all();
+    h.cleanup();
+}

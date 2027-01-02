@@ -83,6 +83,9 @@ pub struct Metrics {
     pub lane_depths: [AtomicU64; 64],
     pub reorder_outstanding: AtomicU64,
     pub window_full_total: AtomicU64,
+    pub cluster_leader: AtomicU64,
+    pub cluster_quorum_available: AtomicU64,
+    pub cluster_propose_errors: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -136,6 +139,9 @@ pub struct MetricsSnapshot {
     pub lane_depth_total: u64,
     pub reorder_outstanding: u64,
     pub window_full_total: u64,
+    pub cluster_leader: u64,
+    pub cluster_quorum_available: u64,
+    pub cluster_propose_errors: u64,
 }
 
 impl Default for Metrics {
@@ -207,6 +213,9 @@ impl Default for Metrics {
             lane_depths: std::array::from_fn(|_| AtomicU64::new(0)),
             reorder_outstanding: AtomicU64::new(0),
             window_full_total: AtomicU64::new(0),
+            cluster_leader: AtomicU64::new(0),
+            cluster_quorum_available: AtomicU64::new(0),
+            cluster_propose_errors: AtomicU64::new(0),
         }
     }
 }
@@ -374,6 +383,21 @@ impl Metrics {
                 "qune_window_full_total",
                 "Admissions stalled on a full reorder window",
                 s.window_full_total,
+            ),
+            (
+                "qune_cluster_leader",
+                "1 when this node is the current Raft leader",
+                s.cluster_leader,
+            ),
+            (
+                "qune_cluster_quorum_available",
+                "1 when this leader has acked a quorum within 3s",
+                s.cluster_quorum_available,
+            ),
+            (
+                "qune_cluster_propose_errors_total",
+                "Raft client_write proposals that failed after retries",
+                s.cluster_propose_errors,
             ),
             (
                 "qune_records_admitted_total",
@@ -673,6 +697,9 @@ impl Metrics {
                 .sum(),
             reorder_outstanding: self.reorder_outstanding.load(Ordering::Relaxed),
             window_full_total: self.window_full_total.load(Ordering::Relaxed),
+            cluster_leader: self.cluster_leader.load(Ordering::Relaxed),
+            cluster_quorum_available: self.cluster_quorum_available.load(Ordering::Relaxed),
+            cluster_propose_errors: self.cluster_propose_errors.load(Ordering::Relaxed),
         }
     }
 }

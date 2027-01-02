@@ -136,6 +136,7 @@ pub struct ClusterConfig {
     pub segment_config: SegmentConfig,
     pub partition_count: usize,
     pub consumer_config: crate::consumer_coordinator::ConsumerConfig,
+    pub metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
 type CoordinatorHolder = Option<(
@@ -150,6 +151,7 @@ pub struct ClusterNode {
     rpc_task: tokio::task::JoinHandle<()>,
     coordinator_holder: tokio::sync::RwLock<CoordinatorHolder>,
     visibility_dyn: Arc<dyn crate::consumer::VisibilityBoundary>,
+    metrics: Option<Arc<crate::metrics::Metrics>>,
     #[allow(dead_code)]
     health: Option<Arc<crate::dispatcher::PipelineHealth>>,
 }
@@ -166,19 +168,25 @@ impl ClusterNode {
     pub fn attach_health(&self, health: Arc<crate::dispatcher::PipelineHealth>) {
         let node_id = self.config.node_id;
         let raft = self.raft.clone();
+        let metrics = self.metrics.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(200));
             loop {
                 interval.tick().await;
-                let ready = {
+                let (leader, ready) = {
                     let m = raft.metrics().borrow_watched().clone();
                     let leader = m.current_leader == Some(node_id);
                     let quorum = match m.last_quorum_acked {
                         Some(at) => at.elapsed() < std::time::Duration::from_secs(3),
                         None => false,
                     };
-                    leader && quorum
+                    (leader, leader && quorum)
                 };
+                if let Some(m) = &metrics {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    m.cluster_leader.store(u64::from(leader), Relaxed);
+                    m.cluster_quorum_available.store(u64::from(ready), Relaxed);
+                }
                 if ready {
                     health.set_leader_ready(true);
                 } else {
@@ -206,6 +214,9 @@ impl ClusterNode {
                         tracing::debug!(attempt, error = %e, "propose client_write failed, retrying");
                     }
                     if tokio::time::Instant::now() >= deadline {
+                        if let Some(m) = &self.metrics {
+                            m.inc(&m.cluster_propose_errors);
+                        }
                         return Err(e.to_string());
                     }
                     let backoff = Duration::from_millis(50u64 << attempt.min(4));
@@ -241,6 +252,31 @@ impl ClusterNode {
         let _ = self.raft.shutdown().await;
     }
 
+    fn spawn_expiry_ticker(
+        self: &Arc<Self>,
+        coordinator: &Arc<crate::consumer_coordinator::ConsumerCoordinator>,
+    ) {
+        let weak_node = Arc::downgrade(self);
+        let weak_coordinator = Arc::downgrade(coordinator);
+        let lease_ms = self.config.consumer_config.member_lease_ms;
+        let interval = Duration::from_millis((lease_ms / 2).clamp(100, 5000));
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                let Some(node) = weak_node.upgrade() else {
+                    break;
+                };
+                if !node.is_leader() {
+                    break;
+                }
+                let Some(coordinator) = weak_coordinator.upgrade() else {
+                    break;
+                };
+                let _ = coordinator.expire_all().await;
+            }
+        });
+    }
+
     pub async fn coordinator(
         self: &Arc<Self>,
     ) -> Option<Arc<crate::consumer_coordinator::ConsumerCoordinator>> {
@@ -273,6 +309,8 @@ impl ClusterNode {
         let hook: Arc<dyn crate::consumer_coordinator::ReplicationHook> = self.clone();
         coordinator.set_replication_hook(Some(hook)).await;
         *holder = Some((key, coordinator.clone()));
+        drop(holder);
+        self.spawn_expiry_ticker(&coordinator);
         Some(coordinator)
     }
 }
@@ -419,6 +457,7 @@ pub async fn start_cluster_node(
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
     }
+    let node_metrics = config.metrics.clone();
     Ok(Arc::new(ClusterNode {
         raft,
         state_machine,
@@ -426,6 +465,7 @@ pub async fn start_cluster_node(
         rpc_task,
         coordinator_holder: tokio::sync::RwLock::new(None),
         visibility_dyn,
+        metrics: node_metrics,
         health: None,
     }))
 }

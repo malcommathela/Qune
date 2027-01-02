@@ -62,6 +62,7 @@ async fn main() {
             peers: peers.clone(),
             segment_config: seg(),
             partition_count: 4,
+            metrics: None,
             consumer_config: Default::default(),
         };
         let vis = Arc::new(DurableVisibility::new());
