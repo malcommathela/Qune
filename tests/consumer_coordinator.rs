@@ -970,6 +970,49 @@ async fn oversize_record_for_frame_budget_is_dead_lettered_not_delivered() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[tokio::test]
+async fn join_heartbeat_timestamp_survives_reopen_for_lease_expiry() {
+    use qune::consumer_coordinator::MemberId;
+    let root = temp_root("lease-reopen");
+    let partition = PartitionId(0);
+    let visibility = seed(&root, partition, 1, 0).await;
+    let clock = Arc::new(ManualClock::new(1000));
+    let config = ConsumerConfig {
+        member_lease_ms: 500,
+        ..consumer_config()
+    };
+    let coordinator = open(&root, visibility.clone(), config, clock.clone()).await;
+    let group = group("g-lease");
+    let member_a = MemberId::new("member-a").unwrap();
+    let member_b = MemberId::new("member-b").unwrap();
+    coordinator
+        .join_group(&group, &member_a, &[partition])
+        .await
+        .unwrap();
+    let joined_b = coordinator
+        .join_group(&group, &member_b, &[partition])
+        .await
+        .unwrap();
+    clock.advance(1001);
+    drop(coordinator);
+    let reopened = open(&root, visibility, config, clock).await;
+    let heartbeat = reopened.heartbeat(&group, &member_b, joined_b.epoch).await;
+    assert!(
+        matches!(heartbeat, Err(CoordinatorError::StaleSession)),
+        "member-a expiry during heartbeat must bump the epoch: {heartbeat:?}"
+    );
+    let rejoined = reopened
+        .join_group(&group, &member_b, &[partition])
+        .await
+        .unwrap();
+    assert!(
+        rejoined.owned.iter().any(|(p, _)| *p == partition),
+        "member-b must own the partition after member-a lease expiry: {:?}",
+        rejoined.owned
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn retry_delay_is_bounded_and_grows() {
     let config = ConsumerConfig {

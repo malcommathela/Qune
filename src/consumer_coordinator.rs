@@ -34,6 +34,7 @@ const KIND_GROUP_LEAVE: u8 = 13;
 /// mode: appended+replicated before the local inactive transition,
 /// so a follower replaying the journal fences the session too.
 const KIND_RELEASE: u8 = 14;
+const KIND_GROUP_JOIN_V2: u8 = 15;
 const MAX_REASON_BYTES: usize = 255;
 
 pub trait Clock: Send + Sync {
@@ -968,7 +969,7 @@ fn apply_journal_entry(
             state.advance_committed();
             state.prune_below_committed();
         }
-        KIND_GROUP_JOIN => {
+        KIND_GROUP_JOIN | KIND_GROUP_JOIN_V2 => {
             let epoch = cursor.u64()?;
             let group = cursor.group()?;
             let member_len = cursor.u16()? as usize;
@@ -980,6 +981,11 @@ fn apply_journal_entry(
             for _ in 0..count {
                 partitions.push(PartitionId(cursor.u32()?));
             }
+            let joined_heartbeat_ms = if kind == KIND_GROUP_JOIN_V2 {
+                cursor.u64()?
+            } else {
+                0
+            };
             cursor.finish()?;
             let membership = inner.memberships.entry(group).or_default();
             if epoch > membership.epoch {
@@ -988,10 +994,13 @@ fn apply_journal_entry(
             for partition in partitions {
                 membership.partitions.insert(partition);
             }
-            membership.members.entry(member).or_insert(MemberState {
+            let member_state = membership.members.entry(member).or_insert(MemberState {
                 last_heartbeat_ms: 0,
                 owned: BTreeSet::new(),
             });
+            if joined_heartbeat_ms > member_state.last_heartbeat_ms {
+                member_state.last_heartbeat_ms = joined_heartbeat_ms;
+            }
         }
         KIND_RELEASE => {
             let partition = PartitionId(cursor.u32()?);
@@ -1738,8 +1747,10 @@ impl ConsumerCoordinator {
                 .checked_add(1)
                 .ok_or(CoordinatorError::InvalidConfig("group epoch exhausted"))?
         };
-        let payload = Self::group_join_payload(new_epoch, group, member_id.as_str(), partitions);
-        self.append_entry(&mut inner, encode_frame(KIND_GROUP_JOIN, &payload))
+        let mut payload =
+            Self::group_join_payload(new_epoch, group, member_id.as_str(), partitions);
+        put_u64(&mut payload, now_ms);
+        self.append_entry(&mut inner, encode_frame(KIND_GROUP_JOIN_V2, &payload))
             .await?;
         {
             let membership = inner.memberships.get_mut(group).expect("membership");
@@ -1790,6 +1801,19 @@ impl ConsumerCoordinator {
             result.push((partition, generation));
         }
         (membership.epoch, result)
+    }
+
+    pub async fn expire_all(&self) -> Result<bool, CoordinatorError> {
+        let mut inner = self.inner.lock().await;
+        let now_ms = self.now_ms();
+        let groups: Vec<GroupId> = inner.memberships.keys().cloned().collect();
+        let mut changed = false;
+        for group in &groups {
+            if self.expire_members(&mut inner, group, now_ms, None).await? {
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
 
     pub async fn heartbeat(
