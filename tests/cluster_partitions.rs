@@ -368,6 +368,156 @@ async fn dropped_follower_catches_up_after_heal() {
     h.shutdown_all();
     h.cleanup();
 }
+async fn fetch_keys(addr: &str, partition: u32) -> Vec<Vec<u8>> {
+    let mut keys = Vec::new();
+    let Some(f) = roundtrip(addr, &encode_fetch(partition, 0, None, 1000)).await else {
+        return keys;
+    };
+    if f.opcode != OP_FETCH_RESPONSE || f.body.len() < 16 {
+        return keys;
+    }
+    let count = u32::from_be_bytes(f.body[12..16].try_into().unwrap()) as usize;
+    let mut pos = 16;
+    for _ in 0..count {
+        if pos + 22 > f.body.len() {
+            break;
+        }
+        let klen = u16::from_be_bytes(f.body[pos + 16..pos + 18].try_into().unwrap()) as usize;
+        let vlen = u32::from_be_bytes(f.body[pos + 18..pos + 22].try_into().unwrap()) as usize;
+        pos += 22;
+        if pos + klen + vlen > f.body.len() {
+            break;
+        }
+        keys.push(f.body[pos..pos + klen].to_vec());
+        pos += klen + vlen;
+    }
+    keys
+}
+
+/// Retention on the leader must not strand a lagging follower: while a
+/// follower is isolated, the leader seals many small segments and
+/// retention deletes them; after heal the follower rebuilds from the
+/// Raft log and holds every acknowledged record.
+#[tokio::test]
+async fn retention_with_lagging_follower_then_heal_converges() {
+    let (mut h, ingress, egress) = Harness::start_proxied_with_env(
+        3,
+        &[
+            ("QUNE_SEGMENT_MAX_BYTES", "1024"),
+            ("QUNE_RETENTION_MAX_BYTES_PER_PARTITION", "1"),
+            ("QUNE_RETENTION_INTERVAL_SECS", "1"),
+        ],
+    )
+    .await;
+    let leader = find_leader(&h, 0).await.expect("leader");
+    let follower = (0..3).find(|i| *i != leader).unwrap();
+    let laddr = h.brokers[leader].client_addr.clone();
+    isolate(&ingress, &egress, follower);
+    let value = vec![b'x'; 128];
+    for s in 0..60u64 {
+        let st = produce(&laddr, 51, s, b"retention-key", &value).await;
+        assert_eq!(st, Some(ACK_COMMITTED), "produce {s} on majority side");
+    }
+    let leader_root = h.brokers[leader].root.clone();
+    let seg_total = |root: &std::path::Path| -> usize {
+        (0..4)
+            .filter_map(|p| {
+                std::fs::read_dir(root.join(qune::storage::PartitionId(p).dir_name())).ok()
+            })
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".seg"))
+                    .count()
+            })
+            .sum()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline && seg_total(&leader_root) > 6 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        seg_total(&leader_root) <= 6,
+        "retention should have deleted sealed segments on leader, still {}",
+        seg_total(&leader_root)
+    );
+    heal(&ingress, &egress, follower).await;
+    assert_eq!(
+        produce(&laddr, 51, 60, b"retention-key", &value).await,
+        Some(ACK_COMMITTED)
+    );
+    let faddr = h.brokers[follower].client_addr.clone();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut seen = 0usize;
+    while Instant::now() < deadline {
+        seen = 0;
+        for p in 0..4 {
+            seen += fetch_keys(&faddr, p)
+                .await
+                .iter()
+                .filter(|k| *k == b"retention-key")
+                .count();
+        }
+        if seen >= 61 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(
+        seen, 61,
+        "healed lagging follower must rebuild all acked records despite leader retention"
+    );
+    h.shutdown_all();
+    h.cleanup();
+}
+
+/// Competing candidates: with every node isolated no node may ack a
+/// write; healing one node's links restores a majority and progress.
+#[tokio::test]
+async fn competing_candidates_no_quorum_no_ack_then_majority_progresses() {
+    let (mut h, ingress, egress) = Harness::start_proxied(3).await;
+    let leader = find_leader(&h, 0).await.expect("leader");
+    assert_eq!(
+        produce(&h.brokers[leader].client_addr.clone(), 61, 0, b"base", b"0").await,
+        Some(ACK_COMMITTED)
+    );
+    for i in 0..3 {
+        isolate(&ingress, &egress, i);
+    }
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    for i in 0..3 {
+        let st = produce(&h.brokers[i].client_addr.clone(), 62, 0, b"iso", b"x").await;
+        assert_ne!(
+            st,
+            Some(ACK_COMMITTED),
+            "fully isolated node {i} acked without quorum"
+        );
+    }
+    heal(&ingress, &egress, 2).await;
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut progressed = false;
+    while Instant::now() < deadline && !progressed {
+        for i in 0..3 {
+            if produce(&h.brokers[i].client_addr.clone(), 63, 0, b"heal2", b"y").await
+                == Some(ACK_COMMITTED)
+            {
+                progressed = true;
+                break;
+            }
+        }
+        if !progressed {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    assert!(
+        progressed,
+        "majority must progress after healing node 2 links"
+    );
+    heal(&ingress, &egress, 0).await;
+    heal(&ingress, &egress, 1).await;
+    h.shutdown_all();
+    h.cleanup();
+}
+
 #[tokio::test]
 async fn probe_noproxy() {
     let mut h = Harness::start(3).await;

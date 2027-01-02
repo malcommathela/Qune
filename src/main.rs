@@ -38,6 +38,14 @@ fn env_u64(name: &str) -> Option<u64> {
     env_value(name).and_then(|value| value.parse::<u64>().ok())
 }
 
+fn shared_segment_config() -> SegmentConfig {
+    let default = SegmentConfig::default();
+    SegmentConfig {
+        max_segment_size: env_u64("QUNE_SEGMENT_MAX_BYTES").unwrap_or(default.max_segment_size),
+        ..default
+    }
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
     tracing_subscriber::fmt::init();
@@ -150,8 +158,8 @@ async fn main() -> io::Result<()> {
                     peers: peers.clone(),
                     rpc_addr,
                     root: storage_root.clone(),
-                    segment_config: SegmentConfig::default(),
-                    partition_count: 4,
+                    segment_config: shared_segment_config(),
+                    partition_count: DispatcherConfig::default().lane_count,
                     consumer_config: cc,
                 },
                 visibility.clone(),
@@ -172,6 +180,7 @@ async fn main() -> io::Result<()> {
     let config = DispatcherConfig {
         storage_root: storage_root.clone(),
         metrics: Some(metrics.clone()),
+        segment_config: shared_segment_config(),
         replication: cluster_node
             .clone()
             .map(|n| n as Arc<dyn qune::dispatcher::ProduceReplicator>),
