@@ -1,10 +1,13 @@
 //! Phase 4 / Issue #6 hardening tests: connection limits, idle timeouts,
 //! metrics, deterministic parser fuzzing, corruption fuzzing, concurrent
 //! stress with a tiny (slow-consumption) window, and shutdown mid-workload.
-use qune::commit::{CommitConfig, DurableVisibility};
+use qune::commit::{CommitConfig, CommitJournal, DurableVisibility, JOURNAL_FILE_NAME};
 use qune::dispatcher::{spawn_dispatcher_with_acks, DispatcherConfig};
 use qune::frame::{encode_frame, read_frame, FrameLimits, RawMessage};
 use qune::metrics::Metrics;
+use qune::netproto::{
+    encode_commit_offset, encode_fetch, encode_produce, parse_commit, parse_fetch, parse_produce,
+};
 use qune::server::{run_server_with_config, ServerConfig};
 use qune::storage::{crc32, LogOffset, LogReader, PartitionId, SegmentConfig, SegmentedLog};
 use std::io::Cursor;
@@ -228,6 +231,60 @@ async fn frame_parser_never_panics_on_mutated_or_truncated_input() {
             assert_eq!(again.key, msg.key);
             assert_eq!(again.value, msg.value);
         }
+    }
+}
+
+#[tokio::test]
+async fn v2_parsers_and_journal_recovery_never_panic_on_mutated_input() {
+    let bodies: Vec<Vec<u8>> = vec![
+        encode_produce(7, 42, b"key", b"value-payload")[5..].to_vec(),
+        encode_fetch(2, 99, Some("group-a"), 16)[5..].to_vec(),
+        encode_commit_offset(1, 12345, "group-a")[5..].to_vec(),
+    ];
+    let mut rng = Lcg(0x5eed_5eed_5eed_5eed);
+    for _ in 0..4000 {
+        let mut bytes = bodies[rng.below(bodies.len())].clone();
+        match rng.below(3) {
+            0 => bytes.truncate(rng.below(bytes.len())),
+            1 => {
+                for _ in 0..rng.below(6) {
+                    let i = rng.below(bytes.len());
+                    bytes[i] ^= (rng.next() as u8) | 1;
+                }
+            }
+            _ => bytes = (0..rng.below(80)).map(|_| rng.next() as u8).collect(),
+        }
+        let _ = parse_produce(&bytes);
+        let _ = parse_fetch(&bytes);
+        let _ = parse_commit(&bytes);
+    }
+    let root = temp_root("journal-fuzz-src");
+    {
+        let mut journal = CommitJournal::open(&root).await.unwrap();
+        let entries: Vec<_> = (0..4u64)
+            .map(|seq| qune::commit::JournalEntry {
+                sequence: seq,
+                partition: PartitionId(0),
+                offset: LogOffset(seq),
+                visible_end: LogOffset(seq + 1),
+                producer: Some((3, seq)),
+            })
+            .collect();
+        journal.append_batch(&entries).await.unwrap();
+    }
+    let original = std::fs::read(root.join(JOURNAL_FILE_NAME)).unwrap();
+    for trial in 0..200 {
+        let dir = temp_root(&format!("journal-fuzz-{trial}"));
+        let mut bytes = original.clone();
+        for _ in 0..rng.below(4) {
+            let at = rng.below(bytes.len());
+            bytes[at] ^= (rng.next() as u8).wrapping_add(1);
+        }
+        std::fs::write(dir.join(JOURNAL_FILE_NAME), &bytes).unwrap();
+        if let Ok(journal) = CommitJournal::open(&dir).await {
+            assert!(journal.watermark().is_none_or(|w| w < 4), "trial {trial}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

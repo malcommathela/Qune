@@ -79,6 +79,10 @@ pub struct Metrics {
     pub retained_segments: AtomicU64,
     pub oldest_retained_offset: AtomicU64,
     pub newest_durable_offset: AtomicU64,
+    pub ingress_depth: AtomicU64,
+    pub lane_depths: [AtomicU64; 64],
+    pub reorder_outstanding: AtomicU64,
+    pub window_full_total: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -128,6 +132,10 @@ pub struct MetricsSnapshot {
     pub retained_segments: u64,
     pub oldest_retained_offset: u64,
     pub newest_durable_offset: u64,
+    pub ingress_depth: u64,
+    pub lane_depth_total: u64,
+    pub reorder_outstanding: u64,
+    pub window_full_total: u64,
 }
 
 impl Default for Metrics {
@@ -195,6 +203,10 @@ impl Default for Metrics {
             retained_segments: AtomicU64::new(0),
             oldest_retained_offset: AtomicU64::new(0),
             newest_durable_offset: AtomicU64::new(0),
+            ingress_depth: AtomicU64::new(0),
+            lane_depths: std::array::from_fn(|_| AtomicU64::new(0)),
+            reorder_outstanding: AtomicU64::new(0),
+            window_full_total: AtomicU64::new(0),
         }
     }
 }
@@ -317,6 +329,51 @@ impl Metrics {
                 "qune_frames_rejected_total",
                 "Frames rejected",
                 s.frames_rejected,
+            ),
+            (
+                "qune_receiver_closed_total",
+                "Ingress sends failed because the receiver was closed",
+                s.receiver_closed,
+            ),
+            (
+                "qune_duplicate_produces_total",
+                "Duplicate producer retries",
+                s.duplicate_produces,
+            ),
+            (
+                "qune_out_of_order_produces_total",
+                "Out-of-order producer sequences rejected",
+                s.out_of_order_produces,
+            ),
+            (
+                "qune_fetch_requests_total",
+                "Fetch requests served",
+                s.fetch_requests,
+            ),
+            (
+                "qune_fetch_records_served_total",
+                "Records served by fetch",
+                s.fetch_records_served,
+            ),
+            (
+                "qune_ingress_depth",
+                "Messages waiting at ingress (last sample)",
+                s.ingress_depth,
+            ),
+            (
+                "qune_lane_depth_total",
+                "Messages waiting in lanes (last sample, summed)",
+                s.lane_depth_total,
+            ),
+            (
+                "qune_reorder_outstanding",
+                "Records in the reorder window (last sample)",
+                s.reorder_outstanding,
+            ),
+            (
+                "qune_window_full_total",
+                "Admissions stalled on a full reorder window",
+                s.window_full_total,
             ),
             (
                 "qune_records_admitted_total",
@@ -493,6 +550,66 @@ impl Metrics {
                 "# HELP {name} {help}\n# TYPE {name} {metric_type}\n{name} {val}\n"
             ));
         }
+        let (lane_append, lane_sync, completion_wait, journal_sync, dedup_sync) =
+            self.stage_means_us();
+        for (name, help, val) in [
+            (
+                "qune_lane_append_mean_us",
+                "Mean lane append latency (microseconds)",
+                lane_append,
+            ),
+            (
+                "qune_lane_sync_mean_us",
+                "Mean lane sync latency (microseconds)",
+                lane_sync,
+            ),
+            (
+                "qune_completion_collect_mean_us",
+                "Mean completion batch collection wait (microseconds)",
+                completion_wait,
+            ),
+            (
+                "qune_journal_sync_mean_us",
+                "Mean journal sync latency (microseconds)",
+                journal_sync,
+            ),
+            (
+                "qune_dedup_sync_mean_us",
+                "Mean dedup sync latency (microseconds)",
+                dedup_sync,
+            ),
+            (
+                "qune_lane_collect_mean_us",
+                "Mean lane collection wait (microseconds)",
+                self.lane_collect_mean_us(),
+            ),
+        ] {
+            out.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {val}\n"
+            ));
+        }
+        for (name, val) in [
+            (
+                "qune_lane_append_samples",
+                self.lane_append_samples.load(Ordering::Relaxed),
+            ),
+            (
+                "qune_lane_sync_samples",
+                self.lane_sync_samples.load(Ordering::Relaxed),
+            ),
+            (
+                "qune_journal_sync_samples",
+                self.journal_sync_samples.load(Ordering::Relaxed),
+            ),
+            (
+                "qune_journal_append_samples",
+                self.journal_append_samples.load(Ordering::Relaxed),
+            ),
+        ] {
+            out.push_str(&format!(
+                "# HELP {name} timing samples\n# TYPE {name} counter\n{name} {val}\n"
+            ));
+        }
         out
     }
 
@@ -548,6 +665,14 @@ impl Metrics {
             retained_segments: self.retained_segments.load(Ordering::Relaxed),
             oldest_retained_offset: self.oldest_retained_offset.load(Ordering::Relaxed),
             newest_durable_offset: self.newest_durable_offset.load(Ordering::Relaxed),
+            ingress_depth: self.ingress_depth.load(Ordering::Relaxed),
+            lane_depth_total: self
+                .lane_depths
+                .iter()
+                .map(|d| d.load(Ordering::Relaxed))
+                .sum(),
+            reorder_outstanding: self.reorder_outstanding.load(Ordering::Relaxed),
+            window_full_total: self.window_full_total.load(Ordering::Relaxed),
         }
     }
 }

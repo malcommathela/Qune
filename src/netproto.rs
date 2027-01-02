@@ -671,31 +671,6 @@ pub fn parse_group_response_v2(body: &[u8]) -> Result<(u64, Vec<(u32, u64)>, u8)
     Ok((epoch, owned, status))
 }
 
-#[cfg(test)]
-mod group_response_tests {
-    use super::*;
-    #[test]
-    fn group_response_v2_roundtrips_generations_and_legacy_parse() {
-        let frame = encode_group_response_v2(
-            OP_JOIN_GROUP_V2_RESPONSE,
-            7,
-            &[(0, 11), (2, 13)],
-            DELIVERY_OK,
-        );
-        let (epoch, owned, status) = parse_group_response_v2(&frame[5..]).unwrap();
-        assert_eq!(epoch, 7);
-        assert_eq!(owned, vec![(0, 11), (2, 13)]);
-        assert_eq!(status, DELIVERY_OK);
-        // Legacy parser still accepts the extended layout.
-        let (epoch, partitions, status) = parse_group_response(&frame[5..]).unwrap();
-        assert_eq!((epoch, partitions, status), (7, vec![0, 2], DELIVERY_OK));
-        // Legacy layout parses with zero generations.
-        let legacy = encode_group_response(OP_HEARTBEAT_RESPONSE, 3, &[1], DELIVERY_OK);
-        let (_, owned, _) = parse_group_response_v2(&legacy[5..]).unwrap();
-        assert_eq!(owned, vec![(1, 0)]);
-    }
-}
-
 pub fn encode_join_ack(partition: u32, generation: u64, committed: u64, status: u8) -> Vec<u8> {
     let mut body = Vec::with_capacity(4 + 8 + 8 + 1);
     body.extend_from_slice(&partition.to_be_bytes());
@@ -967,5 +942,30 @@ impl DedupStore {
         if producer_seq > *last {
             *last = producer_seq;
         }
+    }
+}
+
+#[cfg(test)]
+mod group_response_tests {
+    use super::*;
+    #[test]
+    fn group_response_v2_roundtrips_generations_and_legacy_parse() {
+        let frame = encode_group_response_v2(
+            OP_JOIN_GROUP_V2_RESPONSE,
+            7,
+            &[(0, 11), (2, 13)],
+            DELIVERY_OK,
+        );
+        let (epoch, owned, status) = parse_group_response_v2(&frame[5..]).unwrap();
+        assert_eq!(epoch, 7);
+        assert_eq!(owned, vec![(0, 11), (2, 13)]);
+        assert_eq!(status, DELIVERY_OK);
+        // Legacy parser still accepts the extended layout.
+        let (epoch, partitions, status) = parse_group_response(&frame[5..]).unwrap();
+        assert_eq!((epoch, partitions, status), (7, vec![0, 2], DELIVERY_OK));
+        // Legacy layout parses with zero generations.
+        let legacy = encode_group_response(OP_HEARTBEAT_RESPONSE, 3, &[1], DELIVERY_OK);
+        let (_, owned, _) = parse_group_response_v2(&legacy[5..]).unwrap();
+        assert_eq!(owned, vec![(1, 0)]);
     }
 }

@@ -1950,6 +1950,19 @@ impl ConsumerCoordinator {
             .committed)
     }
 
+    pub async fn lag(
+        &self,
+        group: &GroupId,
+        partition: PartitionId,
+    ) -> Result<u64, CoordinatorError> {
+        let committed = self.committed_offset(group, partition).await?;
+        Ok(self
+            .visibility
+            .visible_end(partition)
+            .0
+            .saturating_sub(committed.0))
+    }
+
     pub async fn group_status(
         &self,
         group: &GroupId,

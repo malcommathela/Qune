@@ -200,6 +200,7 @@ async fn torn_tail_partial_record_is_truncated_on_recovery() {
         let mut log = SegmentedLog::open(&root, partition, config).await.unwrap();
         log.append(0, b"k", b"committed").await.unwrap();
         log.append(1, b"k", b"also-committed").await.unwrap();
+        log.sync_active().await.unwrap();
     }
     let seg = root
         .join("partition-000004")
@@ -212,6 +213,7 @@ async fn torn_tail_partial_record_is_truncated_on_recovery() {
             .await
             .unwrap();
         file.write_all(&[0, 0, 0, 40, 1, 0xDE, 0xAD]).await.unwrap();
+        file.sync_all().await.unwrap();
     }
     let mut log = SegmentedLog::open(&root, partition, config).await.unwrap();
     assert_eq!(log.recovery().records_recovered, 2);

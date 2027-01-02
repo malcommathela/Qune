@@ -35,6 +35,10 @@ async fn run_lane(
         let (records, _closed, collect_elapsed) =
             crate::batching::collect_batch(first, &mut rx, &lane_policy, last_batch_size).await;
         last_batch_size = records.len();
+        if let Some(m) = &metrics {
+            let slot = &m.lane_depths[(partition.0 as usize) % m.lane_depths.len()];
+            slot.store(rx.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         // Stage timing: one Instant per batch, only when metrics attached.
         if let Some(m) = &metrics {
             m.stage_observe(&m.lane_collect_ns, &m.lane_collect_samples, collect_elapsed);
@@ -765,6 +769,12 @@ pub fn spawn_dispatcher_v2_supervised(
                         }
                         retired_total += retired_count;
                     }
+                    if let Some(m) = &coordinator_metrics {
+                        m.reorder_outstanding.store(
+                            lock_buffer(&coordinator_buffer).outstanding() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
                     coordinator_notify.notify_waiters();
                 }
                 loop {
@@ -818,6 +828,12 @@ pub fn spawn_dispatcher_v2_supervised(
             let mut sequence = start_sequence;
             let mut ingress_rx = ingress_rx;
             'ingress: while let Some(message) = ingress_rx.recv().await {
+                if let Some(m) = &config.metrics {
+                    m.ingress_depth.store(
+                        ingress_rx.len() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
                 // Dedup check happens in the single ingress task (no race).
                 if let Some((pid, pseq)) = message.producer {
                     let mut dedup_guard = dedup.lock().await;
@@ -860,6 +876,9 @@ pub fn spawn_dispatcher_v2_supervised(
                     match admission {
                         Ok(admission) => break admission.generation,
                         Err(ReorderError::WindowFull { .. }) => {
+                            if let Some(m) = &config.metrics {
+                                m.inc(&m.window_full_total);
+                            }
                             notified.await;
                         }
                         Err(e) => {
