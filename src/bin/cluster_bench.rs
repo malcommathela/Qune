@@ -176,10 +176,10 @@ async fn main() {
                 ))
                 .await
                 .is_ok()
-            {
-                recovered = Some(t_fail.elapsed());
-                break;
-            }
+        {
+            recovered = Some(t_fail.elapsed());
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     println!("failover_recovery={:?} (old leader {})", recovered, lid);

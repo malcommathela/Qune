@@ -138,17 +138,17 @@ pub struct ClusterConfig {
     pub consumer_config: crate::consumer_coordinator::ConsumerConfig,
 }
 
+type CoordinatorHolder = Option<(
+    (Option<u64>, String),
+    Arc<crate::consumer_coordinator::ConsumerCoordinator>,
+)>;
+
 pub struct ClusterNode {
     pub raft: QuneRaft,
     pub state_machine: state_machine::QuneStateMachine,
     pub config: ClusterConfig,
     rpc_task: tokio::task::JoinHandle<()>,
-    coordinator_holder: tokio::sync::RwLock<
-        Option<(
-            Option<u64>,
-            Arc<crate::consumer_coordinator::ConsumerCoordinator>,
-        )>,
-    >,
+    coordinator_holder: tokio::sync::RwLock<CoordinatorHolder>,
     visibility_dyn: Arc<dyn crate::consumer::VisibilityBoundary>,
     #[allow(dead_code)]
     health: Option<Arc<crate::dispatcher::PipelineHealth>>,
@@ -245,17 +245,20 @@ impl ClusterNode {
         self: &Arc<Self>,
     ) -> Option<Arc<crate::consumer_coordinator::ConsumerCoordinator>> {
         if !self.is_leader() {
+            *self.coordinator_holder.write().await = None;
             return None;
         }
-        let leader = self.leader_id();
-        {
-            let holder = self.coordinator_holder.read().await;
-            if let Some((loaded_leader, coordinator)) = holder.as_ref() {
-                if *loaded_leader == leader {
-                    return Some(coordinator.clone());
-                }
+        let key = (
+            self.leader_id(),
+            format!("{:?}", self.raft.metrics().borrow_watched().current_term),
+        );
+        let mut holder = self.coordinator_holder.write().await;
+        if let Some((loaded_key, coordinator)) = holder.as_ref() {
+            if *loaded_key == key {
+                return Some(coordinator.clone());
             }
         }
+        *holder = None;
         let coordinator = crate::consumer_coordinator::ConsumerCoordinator::open(
             &self.config.root,
             self.config.segment_config,
@@ -269,8 +272,7 @@ impl ClusterNode {
         let coordinator = Arc::new(coordinator);
         let hook: Arc<dyn crate::consumer_coordinator::ReplicationHook> = self.clone();
         coordinator.set_replication_hook(Some(hook)).await;
-        let mut holder = self.coordinator_holder.write().await;
-        *holder = Some((leader, coordinator.clone()));
+        *holder = Some((key, coordinator.clone()));
         Some(coordinator)
     }
 }

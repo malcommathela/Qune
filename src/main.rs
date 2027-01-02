@@ -233,6 +233,7 @@ async fn main() -> io::Result<()> {
     let retention_root = storage_root.clone();
     let retention_visibility = visibility.clone();
     let retention_coordinator = coordinator.clone();
+    let retention_cluster = cluster_node.clone();
     let retention_metrics = metrics.clone();
     let server_config = ServerConfig {
         limits: FrameLimits::default(),
@@ -271,7 +272,13 @@ async fn main() -> io::Result<()> {
                 let mut newest = 0u64;
                 for lane in 0..lane_count {
                     let partition = PartitionId(lane as u32);
-                    let reliable_pins = retention_coordinator.consumer_pins(partition).await;
+                    let reliable_pins = match &retention_cluster {
+                        Some(node) => match node.coordinator().await {
+                            Some(live) => live.consumer_pins(partition).await,
+                            None => continue,
+                        },
+                        None => retention_coordinator.consumer_pins(partition).await,
+                    };
                     let mut pins: Vec<ConsumerPinInput> = reliable_pins
                         .iter()
                         .map(|pin| ConsumerPinInput {

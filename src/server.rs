@@ -197,10 +197,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWriteExt + Unpin,
 {
-    let coordinator = match config.v2.as_ref() {
-        Some(broker) => broker_coordinator(broker).await,
-        None => None,
-    };
+    let cleanup_config = config.clone();
     let mut sessions: Vec<(GroupId, PartitionId, u64)> = Vec::new();
     let mut group_sessions: Vec<(GroupId, MemberId, u64)> = Vec::new();
     let result = handle_v2_connection_inner(
@@ -213,6 +210,10 @@ where
         &mut group_sessions,
     )
     .await;
+    let coordinator = match cleanup_config.v2.as_ref() {
+        Some(broker) => broker_coordinator(broker).await,
+        None => None,
+    };
     if let Some(coordinator) = coordinator {
         for (group, member_id, epoch) in group_sessions {
             let _ = coordinator.leave_group(&group, &member_id, epoch).await;
@@ -480,6 +481,9 @@ async fn handle_join_group(
             return encode_join_ack(0, 0, 0, DELIVERY_ERROR);
         }
     };
+    if partition_id as usize >= broker.lane_count {
+        return encode_join_ack(partition_id, 0, 0, DELIVERY_ERROR);
+    }
     let partition = PartitionId(partition_id);
     let group = match GroupId::new(&group_name) {
         Ok(group) => group,
@@ -523,6 +527,9 @@ async fn handle_join_group_v2(
     else {
         return encode_group_response(OP_JOIN_GROUP_V2_RESPONSE, 0, &[], DELIVERY_ERROR);
     };
+    if partition_count as usize != broker.lane_count {
+        return encode_group_response(OP_JOIN_GROUP_V2_RESPONSE, 0, &[], DELIVERY_ERROR);
+    }
     let coordinator_owned = broker_coordinator(broker).await;
     let Some(coordinator) = &coordinator_owned else {
         return encode_group_response(OP_JOIN_GROUP_V2_RESPONSE, 0, &[], DELIVERY_ERROR);
@@ -892,6 +899,11 @@ async fn handle_v2_fetch(broker: &V2Broker, body: &[u8]) -> Result<Vec<u8>, Stri
                     .committed_offset(&group_id, partition)
                     .await
                     .map_err(|e| e.to_string())?,
+                None if broker.cluster.is_some() => {
+                    return Err(
+                        "not leader: committed fetch requires the cluster leader".to_string()
+                    )
+                }
                 None => load_committed(&broker.storage_root, &group_id, partition)
                     .await
                     .map_err(|e| e.to_string())?,
@@ -998,6 +1010,9 @@ async fn handle_v2_commit(broker: &V2Broker, body: &[u8]) -> Result<Vec<u8>, Str
     let current = load_committed(&broker.storage_root, &group_id, partition)
         .await
         .map_err(|e| e.to_string())?;
+    if broker.cluster.is_some() {
+        return Ok(encode_ack(1, current));
+    }
     if committed < current || committed > visible_end {
         return Ok(encode_ack(1, current));
     }

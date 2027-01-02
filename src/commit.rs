@@ -246,6 +246,7 @@ pub struct CommitJournal {
     /// open. Consumed by the dispatcher to seed `DedupStore` so the
     /// separate dedup file sync leaves the ack critical path.
     pub dedup_mappings: Vec<((u16, u64), u64)>,
+    pub sequence_offsets: Vec<(u64, u64)>,
     fail_next_write: bool,
     fail_next_sync: bool,
 }
@@ -275,6 +276,7 @@ impl CommitJournal {
             entry_count: 0,
             recovery: JournalRecovery::default(),
             dedup_mappings: Vec::new(),
+            sequence_offsets: Vec::new(),
             fail_next_write: false,
             fail_next_sync: false,
         };
@@ -548,6 +550,9 @@ impl CommitJournal {
                 },
             )?);
             journal.watermark = Some(entry.sequence);
+            journal
+                .sequence_offsets
+                .push((entry.sequence, entry.offset.0));
             journal.ends.insert(entry.partition, entry.visible_end);
             journal.entry_count += 1;
             if is_v2 {
@@ -700,6 +705,7 @@ impl CommitJournal {
         file.sync_all().await?;
         let sync_ns = sync_t0.elapsed();
         for entry in entries {
+            self.sequence_offsets.push((entry.sequence, entry.offset.0));
             self.ends.insert(entry.partition, entry.visible_end);
             self.watermark = Some(entry.sequence);
             self.entry_count += 1;
