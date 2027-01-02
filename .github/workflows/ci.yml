@@ -9,6 +9,7 @@ jobs:
   check:
     name: fmt/clippy/test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -24,5 +25,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test
-      - name: Benchmark smoke (one sample each)
-        run: cargo bench --bench v2_production_bench -- --test
+      - name: Benchmark compile smoke
+        # The bench constructs Criterion manually, so `--test` is ignored
+        # and each sample re-runs the full durable workload (~30s/sample
+        # on Windows). Compile-only here; run benchmarks manually.
+        run: cargo bench --bench v2_production_bench --no-run
