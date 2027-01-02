@@ -260,6 +260,73 @@ async fn ack_boundary_kill_after_ack_and_retry_dedup() {
     h.cleanup();
 }
 
+/// Kill-before-ACK: produce in flight, kill the leader without
+/// awaiting its ack. The write may or may not have committed before
+/// the kill, but exactly-once must hold: a retry of the same producer
+/// seq on the new leader resolves (committed-fresh or duplicate) and
+/// dedups thereafter — never two different records under one seq.
+#[tokio::test]
+async fn kill_before_ack_exactly_once_on_retry() {
+    let (mut h, _ingress, _egress) = Harness::start_proxied(3).await;
+    let leader = find_leader(&h, 0).await.expect("leader");
+    let laddr = h.brokers[leader].client_addr.clone();
+    for s in 0..3u64 {
+        assert_eq!(
+            produce(&laddr, 71, s, b"k", format!("v{s}").as_bytes()).await,
+            Some(ACK_COMMITTED)
+        );
+    }
+    let inflight_addr = laddr.clone();
+    let inflight =
+        tokio::spawn(async move { produce(&inflight_addr, 71, 3, b"k", b"v3-inflight").await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    h.brokers[leader].kill();
+    let _ = inflight.await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Retry the in-flight seq on the new leader until it resolves.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut resolved: Option<(usize, u8)> = None;
+    while Instant::now() < deadline && resolved.is_none() {
+        for i in 0..3 {
+            if i == leader {
+                continue;
+            }
+            if let Some(st) = produce(
+                &h.brokers[i].client_addr.clone(),
+                71,
+                3,
+                b"k",
+                b"v3-inflight",
+            )
+            .await
+            {
+                if st == ACK_COMMITTED || st == ACK_DUPLICATE {
+                    resolved = Some((i, st));
+                    break;
+                }
+            }
+        }
+        if resolved.is_none() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+    let (nl, _first_status) =
+        resolved.expect("in-flight seq must resolve on new leader exactly once");
+    let naddr = h.brokers[nl].client_addr.clone();
+    assert_eq!(
+        produce(&naddr, 71, 3, b"k", b"v3-inflight").await,
+        Some(ACK_DUPLICATE),
+        "resolved seq must dedup on retry"
+    );
+    assert_eq!(
+        produce(&naddr, 71, 4, b"k", b"v4").await,
+        Some(ACK_COMMITTED),
+        "next seq commits fresh"
+    );
+    h.shutdown_all();
+    h.cleanup();
+}
+
 /// Failover continuation: producer seqs committed on the old leader are
 /// unknown to the new leader's ingress dedup cursor (it seeded at its own
 /// startup, before Raft-applying them as follower). The next seq must
