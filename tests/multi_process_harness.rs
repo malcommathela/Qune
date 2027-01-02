@@ -174,6 +174,7 @@ impl PartitionProxy {
     }
 }
 pub struct Broker {
+    pub extra_env: Vec<(String, String)>,
     pub rpc_bind: Option<String>,
     pub id: u64,
     pub client_addr: String,
@@ -216,6 +217,17 @@ pub type EgressMap = Vec<Vec<Option<PartitionProxy>>>;
 
 impl Harness {
     pub async fn start_proxied(n: usize) -> (Self, Vec<PartitionProxy>, EgressMap) {
+        Self::start_proxied_with_env(n, &[]).await
+    }
+
+    pub async fn start_proxied_with_env(
+        n: usize,
+        extra_env: &[(&str, &str)],
+    ) -> (Self, Vec<PartitionProxy>, EgressMap) {
+        let extra_env: Vec<(String, String)> = extra_env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         let bin = std::env::var("QUNE_BIN")
             .map(PathBuf::from)
             .unwrap_or_else(|_| {
@@ -271,6 +283,7 @@ impl Harness {
             let root = temp_root(&format!("node{id}"));
             let mut b = Broker {
                 id,
+                extra_env: extra_env.to_vec(),
                 client_addr: client.clone(),
                 rpc_addr: real_rpcs[&id].clone(),
                 root,
@@ -324,6 +337,7 @@ impl Harness {
             let root = temp_root(&format!("node{id}"));
             let mut b = Broker {
                 id,
+                extra_env: Vec::new(),
                 client_addr: client.clone(),
                 rpc_addr: peers[&id].clone(),
                 root,
@@ -439,6 +453,7 @@ impl Broker {
                 if initialize { "1" } else { "0" },
             )
             .env("QUNE_CONSUMER_ACK_TIMEOUT_MS", "5000")
+            .envs(self.extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .env(
                 "QUNE_CLUSTER_RPC_ADDR",
                 self.rpc_bind.clone().unwrap_or_default(),
