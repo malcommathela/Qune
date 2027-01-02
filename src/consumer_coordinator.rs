@@ -1822,6 +1822,19 @@ impl ConsumerCoordinator {
                 member_state.last_heartbeat_ms = now_ms;
             }
         }
+        let needs_reactivation = inner.groups.iter().any(|((g, partition), state)| {
+            g == group
+                && state.owner.as_deref() == Some(member_id.as_str())
+                && inner.memberships.get(group).is_some_and(|m| {
+                    m.members
+                        .get(member_id.as_str())
+                        .is_some_and(|member| member.owned.contains(partition))
+                })
+                && !state.session_active
+        });
+        if needs_reactivation {
+            self.rebalance(&mut inner, group).await?;
+        }
         let (epoch, owned) = self.member_owned(&inner, group, member_id.as_str());
         Ok(GroupJoinOutcome { epoch, owned })
     }
