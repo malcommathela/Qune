@@ -345,8 +345,10 @@ Static voter set only (odd count >= 3, this node's id must be present);
 coordinator proposes payload to Raft -> state machine appends segment,
 syncs, appends+syncs commit journal, advances visibility, persists
 applied meta -> only then producer ACK. The lane does **not** append
-locally in cluster mode (no double-write). Consumer transitions are one
-Raft entry per coordinator batch (atomic across replicas); DLQ entry
+locally in cluster mode (no double-write). Each coordinator journal
+batch is one Raft entry (atomic across replicas for that batch; a
+rebalance fencing several partitions appends one entry per partition,
+so it is not atomic as a whole); DLQ entry
 replicates strictly before its resolution frame. Retention in cluster
 mode clamps to the replicated applied end and refuses to run without
 quorum.

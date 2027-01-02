@@ -3,8 +3,12 @@
 Issue #19. This document distinguishes four concepts that are easy to
 conflate, states the ordering guarantees precisely, and describes the
 single-node consumer-group coordination implemented in
-`ConsumerCoordinator`. **Multi-broker coordination is not implemented**;
-see the boundary section at the end.
+`ConsumerCoordinator`, plus leader-based multi-broker coordination in
+cluster mode (see `docs/REPLICATION.md`): consumer transitions are
+replicated through the Raft log and only the leader serves consumer
+protocol operations; follower-connected consumer clients are rejected
+and must reconnect to the leader. Partition expansion remains
+unimplemented; see the boundary section at the end.
 
 ## Four different things
 
@@ -13,7 +17,7 @@ see the boundary section at the end.
 | Execution lane | A worker task in the dispatcher that appends to one partition's log. Process-local scheduling; lanes do not own data semantics. | one process |
 | Log partition | A durable append-only log (`PartitionId`) with its own offsets, segments, retention manifest, and consumer state. Today partition id == lane index at startup. | durable, one broker |
 | Consumer-group ownership | Which group member currently owns a partition for consuming, fenced by a per-partition generation. | coordinator (single-node) |
-| Broker membership | Which processes serve a group of brokers. **Not implemented** — there is exactly one broker process per storage root. | design only (`docs/REPLICATION.md`) |
+| Broker membership | Which processes serve a group of brokers. Static odd voter set configured at boot (`docs/REPLICATION.md`); one process per storage root. | cluster mode |
 
 `lane_count` in `DispatcherConfig` therefore sets both the lane pool size
 and the partition count, and routing is `lane_for_key(key) mod lane_count`
@@ -130,10 +134,13 @@ per-partition delivery, which is a documented single-node limit.
 
 ## Distributed boundary (follow-up)
 
-Everything above is single-process: one coordinator, one storage root.
-Multi-broker membership, cross-process leases, and partition assignment
-across brokers require the replication/election foundation designed in
-`docs/REPLICATION.md` (Issue #17) and are tracked as a separate
-follow-up issue. Until that lands and is proven with multi-process
-tests, claims are limited to: multiple consumers per group on one
-broker, fenced ownership, and lossless rebalancing.
+The coordinator itself remains single-process per leadership term. In
+cluster mode (Issue #28), that leader coordinator's transitions are
+replicated through the Raft log, membership/ownership epochs are
+durable across failover, and followers reject consumer protocol
+operations (clients reconnect to the leader). Cross-process leases are
+leader-local heartbeats over replicated membership state, not a
+separate lease service. Partition expansion with an epoch-versioned
+routing change is not implemented: the partition count fixed at first
+boot is guarded against silent remapping, and increasing it requires
+the migration design in `docs/REPLICATION.md` §2.11.
