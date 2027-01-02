@@ -88,7 +88,9 @@ impl SmInner {
             ends.insert(partition, log.end_offset());
             logs.insert(partition, log);
         }
+        visibility.seed_from_journal(&journal);
         let (applied, membership, consumer_len, dlq_len) = load_applied_meta(root).await?;
+        let dedup_offsets: HashMap<u64, u64> = journal.sequence_offsets.iter().copied().collect();
         let consumer_path = root.join(CONSUMER_JOURNAL_FILE);
         let dlq_path = root.join(DEAD_LETTER_FILE);
         truncate_file_to(&consumer_path, consumer_len).await?;
@@ -108,7 +110,7 @@ impl SmInner {
             logs,
             journal,
             dedup,
-            dedup_offsets: HashMap::new(),
+            dedup_offsets,
             watermark,
             ends,
             applied,
@@ -219,6 +221,22 @@ impl SmInner {
             }
             write_atomic_path(&destination, bytes).await?;
         }
+        let bundle_len = |name: &str| {
+            bundle
+                .files
+                .iter()
+                .find(|(rel, _)| rel == name)
+                .map(|(_, bytes)| bytes.len() as u64)
+                .unwrap_or(0)
+        };
+        let meta = AppliedMeta {
+            last_log_id: bundle.last_log_id,
+            membership: bundle.last_membership.clone(),
+            consumer_len: bundle_len(CONSUMER_JOURNAL_FILE),
+            dlq_len: bundle_len(DEAD_LETTER_FILE),
+        };
+        let meta_bytes = serde_json::to_vec(&meta).map_err(io::Error::other)?;
+        write_atomic(&self.root, APPLIED_META_FILE, &meta_bytes).await?;
         let fresh = SmInner::open(
             &self.root.clone(),
             self.segment_config,
@@ -475,8 +493,8 @@ impl RaftStateMachine<QuneTypeConfig> for QuneStateMachine {
                             .append(sequence, &key, &value)
                             .await
                             .map_err(io::Error::other)?;
-                    } else if offset.0 < journal_end {
-                        return Err(io_err("state machine segment behind journal end"));
+                    } else {
+                        return Err(io_err("state machine segment diverged from journal end"));
                     }
                     if !touched.contains(&partition) {
                         touched.push(partition);
@@ -617,4 +635,38 @@ pub async fn reopen_coordinator(
                 other => StorageError::Io(io::Error::other(other.to_string())),
             })?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn snapshot_install_preserves_consumer_and_dlq_lengths() {
+        let root = std::env::temp_dir().join(format!("qune-sm-test-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        let visibility = Arc::new(DurableVisibility::new());
+        let mut inner = SmInner::open(&root, SegmentConfig::default(), 1, visibility)
+            .await
+            .unwrap();
+        let bundle = SnapshotBundle {
+            last_log_id: None,
+            last_membership: initial_membership(),
+            files: vec![
+                (CONSUMER_JOURNAL_FILE.to_string(), vec![7u8; 40]),
+                (DEAD_LETTER_FILE.to_string(), vec![9u8; 12]),
+            ],
+        };
+        inner.install_bundle(bundle).await.unwrap();
+        assert_eq!(inner.consumer_len, 40);
+        assert_eq!(inner.dlq_len, 12);
+        assert_eq!(
+            tokio::fs::read(root.join(CONSUMER_JOURNAL_FILE))
+                .await
+                .unwrap()
+                .len(),
+            40
+        );
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
 }

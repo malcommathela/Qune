@@ -14,6 +14,7 @@ use tokio::sync::Mutex;
 pub const RAFT_LOG_FILE: &str = "raft-log.journal";
 pub const RAFT_VOTE_FILE: &str = "raft-vote.json";
 pub const RAFT_COMMITTED_FILE: &str = "raft-committed.json";
+pub const RAFT_PURGED_FILE: &str = "raft-purged.json";
 
 struct LogInner {
     entries: Vec<EntryOf<QuneTypeConfig>>,
@@ -145,11 +146,13 @@ impl FileLogStore {
             read_json_file(&dir.join(RAFT_VOTE_FILE)).await?;
         let committed: Option<LogIdOf<QuneTypeConfig>> =
             read_json_file(&dir.join(RAFT_COMMITTED_FILE)).await?;
+        let purged: Option<LogIdOf<QuneTypeConfig>> =
+            read_json_file(&dir.join(RAFT_PURGED_FILE)).await?;
         Ok(Self {
             inner: Arc::new(Mutex::new(LogInner {
                 entries,
                 frame_lens,
-                purged: None,
+                purged,
                 vote,
                 committed,
                 file,
@@ -308,6 +311,9 @@ impl RaftLogStorage<QuneTypeConfig> for FileLogStore {
         file.seek(std::io::SeekFrom::Start(buf.len() as u64))
             .await?;
         inner.file = file;
+        let purged_bytes = serde_json::to_vec(&inner.purged).map_err(io::Error::other)?;
+        let dir = inner.dir.clone();
+        write_atomic_bytes(&dir, RAFT_PURGED_FILE, &purged_bytes).await?;
         Ok(())
     }
 }
@@ -366,4 +372,27 @@ pub fn entries_snapshot(
         .iter()
         .map(|e| (e.log_id.index, e.clone()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openraft::vote::RaftLeaderId;
+
+    #[tokio::test]
+    async fn purged_log_id_survives_reopen() {
+        let dir = std::env::temp_dir().join(format!("qune-log-test-{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        let mut store = FileLogStore::open(&dir).await.unwrap();
+        let purged = openraft::log_id::LogId {
+            leader_id: openraft::impls::leader_id_adv::LeaderId::new(1, 1),
+            index: 5,
+        };
+        store.purge(purged).await.unwrap();
+        drop(store);
+        let mut reopened = FileLogStore::open(&dir).await.unwrap();
+        let state = reopened.get_log_state().await.unwrap();
+        assert_eq!(state.last_purged_log_id, Some(purged));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
 }
