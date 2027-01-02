@@ -238,7 +238,12 @@ async fn main() -> io::Result<()> {
     let server_config = ServerConfig {
         limits: FrameLimits::default(),
         max_connections: env_usize("QUNE_MAX_CONNECTIONS").unwrap_or(128),
-        idle_timeout: env_usize("QUNE_IDLE_TIMEOUT_SECS").map(|s| Duration::from_secs(s as u64)),
+        idle_timeout: Some(Duration::from_secs(
+            env_usize("QUNE_IDLE_TIMEOUT_SECS").unwrap_or(60) as u64,
+        )),
+        write_timeout: Some(Duration::from_secs(
+            env_usize("QUNE_WRITE_TIMEOUT_SECS").unwrap_or(30) as u64,
+        )),
         metrics: Some(metrics.clone()),
         v2: Some(V2Broker {
             ingress_tx: ingress_tx.clone(),
@@ -422,8 +427,8 @@ async fn main() -> io::Result<()> {
         _ = health.failed() => {
             tracing::error!("pipeline failure: stopping admission");
         }
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("shutdown requested (ctrl-c)");
+        _ = shutdown_signal() => {
+            tracing::info!("shutdown requested (ctrl-c/SIGTERM)");
         }
     }
     // Signal shutdown and AWAIT the server task (bounded). Its own
@@ -525,4 +530,26 @@ async fn main() -> io::Result<()> {
     println!("processed {total} messages across {} lanes", lanes.len());
     println!("metrics: {:?}", metrics.snapshot());
     Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

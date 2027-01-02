@@ -29,6 +29,7 @@ pub struct ServerConfig {
     pub limits: FrameLimits,
     pub max_connections: usize,
     pub idle_timeout: Option<Duration>,
+    pub write_timeout: Option<Duration>,
     pub metrics: Option<Arc<Metrics>>,
     /// Enables protocol v2 (produce acks / fetch / commit over TCP) when
     /// present. `None` keeps the legacy fire-and-forget v1 behaviour.
@@ -41,6 +42,7 @@ impl Default for ServerConfig {
             limits: FrameLimits::default(),
             max_connections: 128,
             idle_timeout: None,
+            write_timeout: None,
             metrics: None,
             v2: None,
         }
@@ -61,6 +63,19 @@ pub struct V2Broker {
     pub health: Option<Arc<crate::dispatcher::PipelineHealth>>,
     pub coordinator: Option<Arc<ConsumerCoordinator>>,
     pub cluster: Option<Arc<crate::cluster::ClusterNode>>,
+}
+
+async fn write_bounded<W>(writer: &mut W, bytes: &[u8], timeout: Option<Duration>) -> bool
+where
+    W: AsyncWriteExt + Unpin,
+{
+    match timeout {
+        Some(d) => tokio::time::timeout(d, writer.write_all(bytes))
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false),
+        None => writer.write_all(bytes).await.is_ok(),
+    }
 }
 
 pub async fn broker_coordinator(broker: &V2Broker) -> Option<Arc<ConsumerCoordinator>> {
@@ -279,7 +294,23 @@ where
             }
         };
         if is_v2_opcode(first) {
-            let frame = match read_v2_frame(&mut reader).await {
+            let frame_result = if let Some(timeout) = config.idle_timeout {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => return Ok(handled),
+                    _ = tokio::time::sleep(timeout) => {
+                        if let Some(m) = &metrics { m.inc(&m.idle_timeouts); }
+                        return Ok(handled);
+                    }
+                    result = read_v2_frame(&mut reader) => result,
+                }
+            } else {
+                tokio::select! {
+                    _ = shutdown.changed() => return Ok(handled),
+                    result = read_v2_frame(&mut reader) => result,
+                }
+            };
+            let frame = match frame_result {
                 Ok(Some(frame)) => frame,
                 Ok(None) => return Ok(handled),
                 Err(e) => {
@@ -304,7 +335,7 @@ where
                             status: ACK_ERROR,
                         });
                     let bytes = encode_produce_ack(&ack);
-                    if writer.write_all(&bytes).await.is_err() {
+                    if !write_bounded(&mut writer, &bytes, config.write_timeout).await {
                         return Ok(handled);
                     }
                 }
@@ -323,11 +354,23 @@ where
                     };
                     match fetch_result {
                         Ok(bytes) => {
-                            if writer.write_all(&bytes).await.is_err() {
+                            if let Some(m) = &metrics {
+                                let served = u32::from_be_bytes(
+                                    bytes
+                                        .get(17..21)
+                                        .and_then(|b| b.try_into().ok())
+                                        .unwrap_or_default(),
+                                );
+                                m.inc_n(&m.fetch_records_served, served as u64);
+                            }
+                            if !write_bounded(&mut writer, &bytes, config.write_timeout).await {
                                 return Ok(handled);
                             }
                         }
                         Err(e) => {
+                            if let Some(m) = &metrics {
+                                m.inc(&m.frames_rejected);
+                            }
                             tracing::warn!(error = %e, "fetch failed, closing connection");
                             return Err(FrameError::Io(io::Error::other(e.to_string())));
                         }
@@ -340,11 +383,14 @@ where
                     // abandoned mid-write by a shutdown race.
                     match handle_v2_commit(&broker, &frame.body).await {
                         Ok(bytes) => {
-                            if writer.write_all(&bytes).await.is_err() {
+                            if !write_bounded(&mut writer, &bytes, config.write_timeout).await {
                                 return Ok(handled);
                             }
                         }
                         Err(e) => {
+                            if let Some(m) = &metrics {
+                                m.inc(&m.frames_rejected);
+                            }
                             tracing::warn!(error = %e, "commit failed, closing connection");
                             return Err(FrameError::Io(io::Error::other(e.to_string())));
                         }
@@ -352,51 +398,57 @@ where
                 }
                 OP_JOIN_GROUP => {
                     handled += 1;
-                    let bytes = handle_join_group(&broker, &frame.body, sessions).await;
-                    if writer.write_all(&bytes).await.is_err() {
+                    let bytes = handle_join_group(&broker, &metrics, &frame.body, sessions).await;
+                    if !write_bounded(&mut writer, &bytes, config.write_timeout).await {
                         return Ok(handled);
                     }
                 }
                 OP_RELIABLE_FETCH => {
                     handled += 1;
-                    let bytes = handle_reliable_fetch(&broker, &frame.body).await;
-                    if writer.write_all(&bytes).await.is_err() {
+                    let bytes = handle_reliable_fetch(&broker, &metrics, &frame.body).await;
+                    if !write_bounded(&mut writer, &bytes, config.write_timeout).await {
                         return Ok(handled);
                     }
                 }
                 OP_DELIVERY_ACK => {
                     handled += 1;
-                    let bytes = handle_delivery_ack(&broker, &frame.body, false).await;
-                    if writer.write_all(&bytes).await.is_err() {
+                    let bytes = handle_delivery_ack(&broker, &metrics, &frame.body, false).await;
+                    if !write_bounded(&mut writer, &bytes, config.write_timeout).await {
                         return Ok(handled);
                     }
                 }
                 OP_DELIVERY_NACK => {
                     handled += 1;
-                    let bytes = handle_delivery_ack(&broker, &frame.body, true).await;
-                    if writer.write_all(&bytes).await.is_err() {
+                    let bytes = handle_delivery_ack(&broker, &metrics, &frame.body, true).await;
+                    if !write_bounded(&mut writer, &bytes, config.write_timeout).await {
                         return Ok(handled);
                     }
                 }
                 OP_JOIN_GROUP_V2 => {
                     handled += 1;
-                    let bytes =
-                        handle_join_group_v2(&broker, &frame.body, sessions, group_sessions).await;
-                    if writer.write_all(&bytes).await.is_err() {
+                    let bytes = handle_join_group_v2(
+                        &broker,
+                        &metrics,
+                        &frame.body,
+                        sessions,
+                        group_sessions,
+                    )
+                    .await;
+                    if !write_bounded(&mut writer, &bytes, config.write_timeout).await {
                         return Ok(handled);
                     }
                 }
                 OP_HEARTBEAT => {
                     handled += 1;
-                    let bytes = handle_heartbeat(&broker, &frame.body, sessions).await;
-                    if writer.write_all(&bytes).await.is_err() {
+                    let bytes = handle_heartbeat(&broker, &metrics, &frame.body, sessions).await;
+                    if !write_bounded(&mut writer, &bytes, config.write_timeout).await {
                         return Ok(handled);
                     }
                 }
                 OP_LEAVE_GROUP => {
                     handled += 1;
-                    let bytes = handle_leave_group(&broker, &frame.body).await;
-                    if writer.write_all(&bytes).await.is_err() {
+                    let bytes = handle_leave_group(&broker, &metrics, &frame.body).await;
+                    if !write_bounded(&mut writer, &bytes, config.write_timeout).await {
                         return Ok(handled);
                     }
                 }
@@ -471,12 +523,16 @@ fn delivery_status(error: &CoordinatorError) -> u8 {
 
 async fn handle_join_group(
     broker: &V2Broker,
+    metrics: &Option<Arc<Metrics>>,
     body: &[u8],
     sessions: &mut Vec<(GroupId, PartitionId, u64)>,
 ) -> Vec<u8> {
     let (partition_id, group_name) = match parse_join_group(body) {
         Ok(parsed) => parsed,
         Err(error) => {
+            if let Some(m) = metrics {
+                m.inc(&m.frames_rejected);
+            }
             tracing::warn!(error = %error, "invalid join-group frame");
             return encode_join_ack(0, 0, 0, DELIVERY_ERROR);
         }
@@ -511,6 +567,7 @@ async fn handle_join_group(
 
 async fn handle_join_group_v2(
     broker: &V2Broker,
+    metrics: &Option<Arc<Metrics>>,
     body: &[u8],
     sessions: &mut Vec<(GroupId, PartitionId, u64)>,
     group_sessions: &mut Vec<(GroupId, MemberId, u64)>,
@@ -518,6 +575,9 @@ async fn handle_join_group_v2(
     let parsed = match parse_join_group_v2(body) {
         Ok(parsed) => parsed,
         Err(error) => {
+            if let Some(m) = metrics {
+                m.inc(&m.frames_rejected);
+            }
             tracing::warn!(error = %error, "invalid join-group-v2 frame");
             return encode_group_response(OP_JOIN_GROUP_V2_RESPONSE, 0, &[], DELIVERY_ERROR);
         }
@@ -561,12 +621,16 @@ async fn handle_join_group_v2(
 
 async fn handle_heartbeat(
     broker: &V2Broker,
+    metrics: &Option<Arc<Metrics>>,
     body: &[u8],
     sessions: &mut Vec<(GroupId, PartitionId, u64)>,
 ) -> Vec<u8> {
     let parsed = match parse_heartbeat(body) {
         Ok(parsed) => parsed,
         Err(error) => {
+            if let Some(m) = metrics {
+                m.inc(&m.frames_rejected);
+            }
             tracing::warn!(error = %error, "invalid heartbeat frame");
             return encode_group_response(OP_HEARTBEAT_RESPONSE, 0, &[], DELIVERY_ERROR);
         }
@@ -595,10 +659,17 @@ async fn handle_heartbeat(
     }
 }
 
-async fn handle_leave_group(broker: &V2Broker, body: &[u8]) -> Vec<u8> {
+async fn handle_leave_group(
+    broker: &V2Broker,
+    metrics: &Option<Arc<Metrics>>,
+    body: &[u8],
+) -> Vec<u8> {
     let parsed = match parse_heartbeat(body) {
         Ok(parsed) => parsed,
         Err(error) => {
+            if let Some(m) = metrics {
+                m.inc(&m.frames_rejected);
+            }
             tracing::warn!(error = %error, "invalid leave-group frame");
             return encode_group_response(OP_LEAVE_GROUP_RESPONSE, 0, &[], DELIVERY_ERROR);
         }
@@ -621,7 +692,11 @@ async fn handle_leave_group(broker: &V2Broker, body: &[u8]) -> Vec<u8> {
     }
 }
 
-async fn handle_reliable_fetch(broker: &V2Broker, body: &[u8]) -> Vec<u8> {
+async fn handle_reliable_fetch(
+    broker: &V2Broker,
+    metrics: &Option<Arc<Metrics>>,
+    body: &[u8],
+) -> Vec<u8> {
     let encode_response = |partition_id: u32,
                            generation: u64,
                            status: u8,
@@ -651,6 +726,9 @@ async fn handle_reliable_fetch(broker: &V2Broker, body: &[u8]) -> Vec<u8> {
     let (partition_id, generation, max_records, group_name) = match parse_reliable_fetch(body) {
         Ok(parsed) => parsed,
         Err(error) => {
+            if let Some(m) = metrics {
+                m.inc(&m.frames_rejected);
+            }
             tracing::warn!(error = %error, "invalid reliable-fetch frame");
             let partition_id = if body.len() >= 4 {
                 u32::from_be_bytes(body[0..4].try_into().unwrap())
@@ -688,7 +766,12 @@ async fn handle_reliable_fetch(broker: &V2Broker, body: &[u8]) -> Vec<u8> {
     }
 }
 
-async fn handle_delivery_ack(broker: &V2Broker, body: &[u8], nack: bool) -> Vec<u8> {
+async fn handle_delivery_ack(
+    broker: &V2Broker,
+    metrics: &Option<Arc<Metrics>>,
+    body: &[u8],
+    nack: bool,
+) -> Vec<u8> {
     let opcode = if nack {
         OP_DELIVERY_NACK_RESPONSE
     } else {
@@ -705,6 +788,9 @@ async fn handle_delivery_ack(broker: &V2Broker, body: &[u8], nack: bool) -> Vec<
                 reason,
             )),
             Err(error) => {
+                if let Some(m) = metrics {
+                    m.inc(&m.frames_rejected);
+                }
                 tracing::warn!(error = %error, "invalid delivery-nack frame");
                 None
             }
@@ -720,6 +806,9 @@ async fn handle_delivery_ack(broker: &V2Broker, body: &[u8], nack: bool) -> Vec<
                 String::new(),
             )),
             Err(error) => {
+                if let Some(m) = metrics {
+                    m.inc(&m.frames_rejected);
+                }
                 tracing::warn!(error = %error, "invalid delivery-ack frame");
                 None
             }
@@ -1166,6 +1255,7 @@ where
     let _ = stop_tx.send(true);
     let mut handler_error: Option<String> = None;
     for handler in handlers {
+        let abort_handle = handler.abort_handle();
         match tokio::time::timeout(HANDLER_JOIN_TIMEOUT, handler).await {
             Ok(Ok(())) => {}
             Ok(Err(join_err)) => {
@@ -1174,6 +1264,7 @@ where
                     .get_or_insert_with(|| format!("connection handler panicked: {join_err}"));
             }
             Err(_) => {
+                abort_handle.abort();
                 tracing::error!(
                     timeout_secs = HANDLER_JOIN_TIMEOUT.as_secs(),
                     "connection handler did not finish within join timeout; aborting"
