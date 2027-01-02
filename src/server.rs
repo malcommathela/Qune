@@ -8,11 +8,12 @@ use crate::netproto::{
     encode_produce_ack, parse_commit, parse_delivery_ack, parse_delivery_nack, parse_fetch,
     parse_heartbeat, parse_join_group, parse_join_group_v2, parse_produce, parse_reliable_fetch,
     read_v2_frame, ProduceAck, ACK_ERROR, DELIVERY_DEAD_LETTERED, DELIVERY_DUPLICATE,
-    DELIVERY_ERROR, DELIVERY_INVALID, DELIVERY_OFFSET_EXPIRED, DELIVERY_OK, DELIVERY_STALE_SESSION,
-    MAX_V2_BODY, OP_COMMIT_OFFSET, OP_DELIVERY_ACK, OP_DELIVERY_ACK_RESPONSE, OP_DELIVERY_NACK,
-    OP_DELIVERY_NACK_RESPONSE, OP_FETCH, OP_HEARTBEAT, OP_HEARTBEAT_RESPONSE, OP_JOIN_GROUP,
-    OP_JOIN_GROUP_V2, OP_JOIN_GROUP_V2_RESPONSE, OP_LEAVE_GROUP, OP_LEAVE_GROUP_RESPONSE,
-    OP_PRODUCE, OP_RELIABLE_FETCH, OP_RELIABLE_FETCH_RESPONSE,
+    DELIVERY_ERROR, DELIVERY_INVALID, DELIVERY_NOT_LEADER, DELIVERY_OFFSET_EXPIRED, DELIVERY_OK,
+    DELIVERY_STALE_SESSION, MAX_V2_BODY, OP_COMMIT_OFFSET, OP_DELIVERY_ACK,
+    OP_DELIVERY_ACK_RESPONSE, OP_DELIVERY_NACK, OP_DELIVERY_NACK_RESPONSE, OP_FETCH, OP_HEARTBEAT,
+    OP_HEARTBEAT_RESPONSE, OP_JOIN_GROUP, OP_JOIN_GROUP_V2, OP_JOIN_GROUP_V2_RESPONSE,
+    OP_LEAVE_GROUP, OP_LEAVE_GROUP_RESPONSE, OP_PRODUCE, OP_RELIABLE_FETCH,
+    OP_RELIABLE_FETCH_RESPONSE,
 };
 use crate::storage::{LogOffset, LogReader, PartitionId, SegmentConfig};
 use std::io;
@@ -75,6 +76,14 @@ where
             .map(|r| r.is_ok())
             .unwrap_or(false),
         None => writer.write_all(bytes).await.is_ok(),
+    }
+}
+
+fn no_coordinator_status(broker: &V2Broker) -> u8 {
+    if broker.cluster.is_some() {
+        DELIVERY_NOT_LEADER
+    } else {
+        DELIVERY_ERROR
     }
 }
 
@@ -546,7 +555,7 @@ async fn handle_join_group(
         Err(_) => return encode_join_ack(partition_id, 0, 0, DELIVERY_ERROR),
     };
     let Some(coordinator) = &broker_coordinator(broker).await else {
-        return encode_join_ack(partition_id, 0, 0, DELIVERY_ERROR);
+        return encode_join_ack(partition_id, 0, 0, no_coordinator_status(broker));
     };
     match coordinator.join(&group, partition).await {
         Ok(outcome) => {
@@ -592,7 +601,12 @@ async fn handle_join_group_v2(
     }
     let coordinator_owned = broker_coordinator(broker).await;
     let Some(coordinator) = &coordinator_owned else {
-        return encode_group_response(OP_JOIN_GROUP_V2_RESPONSE, 0, &[], DELIVERY_ERROR);
+        return encode_group_response(
+            OP_JOIN_GROUP_V2_RESPONSE,
+            0,
+            &[],
+            no_coordinator_status(broker),
+        );
     };
     let partitions: Vec<PartitionId> = (0..partition_count).map(PartitionId).collect();
     match coordinator
@@ -642,7 +656,7 @@ async fn handle_heartbeat(
     };
     let coordinator_owned = broker_coordinator(broker).await;
     let Some(coordinator) = &coordinator_owned else {
-        return encode_group_response(OP_HEARTBEAT_RESPONSE, 0, &[], DELIVERY_ERROR);
+        return encode_group_response(OP_HEARTBEAT_RESPONSE, 0, &[], no_coordinator_status(broker));
     };
     match coordinator.heartbeat(&group, &member_id, epoch).await {
         Ok(outcome) => {
@@ -681,7 +695,12 @@ async fn handle_leave_group(
     };
     let coordinator_owned = broker_coordinator(broker).await;
     let Some(coordinator) = &coordinator_owned else {
-        return encode_group_response(OP_LEAVE_GROUP_RESPONSE, 0, &[], DELIVERY_ERROR);
+        return encode_group_response(
+            OP_LEAVE_GROUP_RESPONSE,
+            0,
+            &[],
+            no_coordinator_status(broker),
+        );
     };
     match coordinator.leave_group(&group, &member_id, epoch).await {
         Ok(()) => encode_group_response(OP_LEAVE_GROUP_RESPONSE, epoch, &[], DELIVERY_OK),
@@ -745,7 +764,7 @@ async fn handle_reliable_fetch(
     };
     let coordinator_owned = broker_coordinator(broker).await;
     let Some(coordinator) = &coordinator_owned else {
-        return encode_response(partition_id, generation, DELIVERY_ERROR, &[]);
+        return encode_response(partition_id, generation, no_coordinator_status(broker), &[]);
     };
     match coordinator
         .fetch_bounded(
@@ -829,7 +848,7 @@ async fn handle_delivery_ack(
     };
     let coordinator_owned = broker_coordinator(broker).await;
     let Some(coordinator) = &coordinator_owned else {
-        return encode_delivery_response(opcode, partition_id, 0, DELIVERY_ERROR);
+        return encode_delivery_response(opcode, partition_id, 0, no_coordinator_status(broker));
     };
     let result = if nack {
         coordinator
