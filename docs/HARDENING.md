@@ -26,9 +26,12 @@ at-least-once behind the durable watermark.
 
 ## Graceful shutdown
 
-Setting the shared `watch<bool>` shutdown flag stops the accept loop, lets
-each connection handler finish forwarding its already-read frame (or exit at
-the next read/send), and only then is ingress dropped. The dispatcher drains:
+Setting the shared `watch<bool>` shutdown flag stops the accept loop; each
+connection handler exits at its next read/send boundary (a frame already
+read but not yet forwarded may be dropped uncounted; v2 produce/commit
+operations already admitted drain to their durable result), and only then
+is ingress dropped. Handlers that exceed the 30s join timeout are aborted.
+The binary handles SIGTERM (Unix) as well as Ctrl-C. The dispatcher drains:
 all accepted records complete their lane append + journal sync and fire acks
 before `spawn_dispatcher_with_acks` returns. Records still only inside a TCP
 socket buffer when the client disconnects are not accepted and cannot be
@@ -60,14 +63,25 @@ ordering — each is a pure counter/gauge, no cross-counter invariant except
 `Metrics::prometheus()` renders all of them in Prometheus text format
 (`qune_*`). Wire it into `DispatcherConfig::metrics` and
 `ServerConfig::metrics`; the shipped binary sets both and prints a snapshot
-at exit (`QUNE_MAX_CONNECTIONS`, `QUNE_IDLE_TIMEOUT_SECS` env vars).
+at exit (`QUNE_MAX_CONNECTIONS`, `QUNE_IDLE_TIMEOUT_SECS` — default 60s — and
+`QUNE_WRITE_TIMEOUT_SECS` — default 30s — env vars). The Prometheus surface
+also exports sampled gauges (`qune_ingress_depth`, `qune_lane_depth_total`,
+`qune_reorder_outstanding`), `qune_window_full_total`, fetch/duplicate/
+receiver-closed counters, and per-stage mean latencies with sample counts
+(`qune_lane_sync_mean_us`, `qune_journal_sync_mean_us`, …). All series are
+label-free, so cardinality is bounded by construction. There is still no
+HTTP metrics endpoint in the binary; `prometheus()` is a library API.
 
 Structured tracing uses `tracing` + `tracing-subscriber` (`RUST_LOG`-style
 filtering via the subscriber default; journal recovery, frame rejections,
-connection-limit drops and idle closes are logged with fields).
+connection-limit drops and idle closes are logged with fields). Logs carry
+identifiers (group/member ids, peer addresses, offsets) but never key/value
+payloads.
 
 Consumer lag per group/partition remains available in-process via
-`GroupReader::lag()` (visible end − committed offset).
+`GroupReader::lag()` (legacy) and `ConsumerCoordinator::lag()` (reliable
+groups; visible end − committed offset). It is not exported as a Prometheus
+series because group ids are unbounded labels.
 
 ## Deterministic fuzz / stress (tests/hardening.rs)
 
@@ -75,6 +89,10 @@ No external fuzz crates; a fixed-seed xorshift PRNG keeps runs reproducible:
 
 - **Frame parser**: 4,000 mutated/truncated/random inputs — must never panic
   or hang, and anything accepted must round-trip through encode/read.
+- **Protocol-v2 parsers + journal recovery**: 4,000 mutated produce/fetch/
+  commit bodies and 200 mutated commit-journal files — parse/open must
+  return a value or an error, never panic, and a recovered journal watermark
+  never exceeds the valid prefix.
 - **Storage recovery**: 300 single-byte corruptions of a real segment —
   `LogReader`/`SegmentedLog` must yield either the exact valid prefix
   (offsets/sequences/values checked) or a hard error. Corruption in a sealed
